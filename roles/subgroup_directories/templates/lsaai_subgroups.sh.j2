@@ -48,161 +48,31 @@ curl_it() {
     curl "${args[@]}"
 }
 
+
+echo -n "Collecting user information ... "
 USER_ALL_INFO="$(curl_it "${BASE_URL}/authzResolver/getPerunPrincipal")"
 USER_ID="$(echo "${USER_ALL_INFO}" | jq '.user.id')"
 $DEBUG && echo "  >> USER_ID >$USER_ID< <<"
+echo "done"
 
-MEMBER_ID="$(curl_it "$BASE_URL/membersManager/getMemberByUser" \
+MEMBER_ID="$(curl_it "${BASE_URL}/membersManager/getMemberByUser" \
     "$(jq -n --argjson user "$USER_ID" --argjson vo "$VO_ID" '{user: $user, vo: $vo}')" \
     | jq -r '.id')"
 $DEBUG && echo "  >> MEMBER_ID >${MEMBER_ID}< <<"
 
+echo -n "Collecting information about groups ... "
 my_admin_groups=$(curl_it "${BASE_URL}/usersManager/getGroupsWhereUserIsAdmin" "{\"user\": ${USER_ID}, \"vo\": ${VO_ID} }")
-my_member_groups="$(curl_it "$BASE_URL/groupsManager/getMemberGroups" "{\"member\": ${MEMBER_ID} }")"
+my_member_groups="$(curl_it "${BASE_URL}/groupsManager/getMemberGroups" "{\"member\": ${MEMBER_ID} }")"
+echo "done"
 
 # Exit if no groups
 jq -e 'length == 0' <<< "${my_member_groups}" >/dev/null 2>&1 && { echo "error, member not part of any of the groups ... exiting" && exit 1; }
 
-# $1 parentName
-# $2 subgroupname
-# $3 expirationdays
-make_new_subgroup(){
-   local parentNameClean="${1}"
-   local parentName="${1//\-/\:}"
-   local subgroupname="${2//\-/\_}"
-   local expirationdays="${3}"
-
-   all_groups=$(curl_it "$BASE_URL/groupsManager/getAllGroups" "{\"vo\":\"$VO_ID\"}")
-   parentId=$(echo "${all_groups}" | jq -r --arg name "${parentName}" 'map(select(.name==$name)) | .[0].id')
-
-   if [[ -z "$parentId" || "$parentId" == "null" ]]; then
-       echo "Error: could not find group '${parentNameClean}'"
-       exit 1
-   fi
-
-   echo "Resolved parent '${parentName}' -> id: ${parentId}"
-
-   # find dms group by walk up from parentId
-   dms_group_id=""
-   current_id="$parentId"
-   while [[ -n "$current_id" && "$current_id" != "null" ]]; do
-       dms_group_id=$(echo "$all_groups" | jq -r --argjson pid "$current_id" \
-           'map(select(.shortName=="dms" and .parentGroupId==$pid)) | .[0].id // empty')
-       [[ -n "$dms_group_id" ]] && break
-       current_id=$(echo "$all_groups" | jq -r --argjson id "$current_id" \
-           'map(select(.id==$id)) | .[0].parentGroupId // empty')
-   done
-
-   ${DEBUG} && echo "dms group id: $dms_group_id"
-
-   # Create group
-   new_group=$(curl_it "$BASE_URL/groupsManager/createGroup" \
-      "{\"parentGroup\": $parentId, \"group\": {\"name\": \"$subgroupname\"}}")
-   ${DEBUG2} && echo "createGroup raw response: $new_group"
-   new_group_id=$(echo "$new_group" | jq -r '.id')
-   ${DEBUG} && echo "new_group_id: $new_group_id"
-
-   # Add admin user
-   ${DEBUG} && echo "Adding admin user $USER_ID to group $new_group_id"
-   curl_it "$BASE_URL/groupsManager/addAdmin" \
-       "{\"group\": \"$new_group_id\", \"user\": \"$USER_ID\"}"
-
-   # Add regular user
-   ${DEBUG} && echo "Adding user as a regular user $USER_ID to group $new_group_id"
-   curl_it "$BASE_URL/groupsManager/addMember" \
-       "{\"group\": \"$new_group_id\", \"member\": \"$MEMBER_ID\"}"
-
-   # Set membership expiration attribute
-   ${DEBUG} && echo "Adding expiration attribute: +${expirationdays}d"
-   curl_it "$BASE_URL/attributesManager/setAttributes" \
-       "{\"attributes\":[{\"namespace\":\"urn:perun:group:attribute-def:def\",\"type\":\"java.util.LinkedHashMap\",\"id\":3375,\"friendlyName\":\"groupMembershipExpirationRules\",\"value\":{\"period\":\"+${expirationdays}d\"}}],\"group\":\"$new_group_id\"}"
-
-   # Set unix group name attribute
-   ${DEBUG} && echo "Adding unix attribute: $parentNameClean-$subgroupname"
-   curl_it "$BASE_URL/attributesManager/setAttribute" \
-       "{\"attribute\":{\"id\":3691,\"friendlyName\":\"unixGroupName-namespace:ggcc\",\"namespace\":\"urn:perun:group:attribute-def:def\",\"type\":\"java.lang.String\",\"displayName\":\"Unix group name in ggcc\",\"value\":\"$parentNameClean-$subgroupname\"},\"group\":$new_group_id}"
-
-   # Create application form and items
-   ${DEBUG} && echo "Creating application form for group $new_group_id"
-   curl_it "$BASE_URL/registrarManager/createApplicationForm" "{\"group\":$new_group_id}"
-
-   ${DEBUG} && echo "Updating form items for group $new_group_id"
-   curl_it "$BASE_URL/registrarManager/updateFormItems" "$(jq -cn \
-       --argjson gid "$new_group_id" '{
-           group: $gid,
-           items: [
-               {
-                   applicationTypes: ["INITIAL","EXTENSION"],
-                   ordnum: 0, type: "HEADING", shortname: "title",
-                   required: false, updatable: true, disabled: "NEVER", hidden: "NEVER",
-                   i18n: { en: { label: "Join the group", help: "", errorMessage: "" } }
-               },
-               {
-                   applicationTypes: ["INITIAL","EXTENSION"],
-                   ordnum: 1, type: "AUTO_SUBMIT_BUTTON", shortname: "autosubmit",
-                   required: false, updatable: true, disabled: "NEVER", hidden: "NEVER",
-                   i18n: { en: { label: "", help: "", errorMessage: "" } }
-               }
-           ]
-       }')"
-
-   # Add application mail notification for both INITIAL and EXTENSION
-   for type in INITIAL EXTENSION; do
-     curl_it "$BASE_URL/registrarManager/addApplicationMail" "$(jq -cn \
-       --argjson gid "$new_group_id" \
-       --arg vo "$VO_ID" \
-       --arg type "$type" '{
-         group: $gid,
-         mail: {
-           appType: $type,
-           mailType: "APP_CREATED_VO_ADMIN", send: true,
-           message: {
-             en: {
-               locale: "en", htmlFormat: false,
-               subject: "There is a pending application for {groupName} membership",
-               text: "User {firstName} {lastName} (re)applied for membership.\nYou can approve or reject the request at the following URL\nhttps://perun.aai.lifescience-ri.eu/organizations/\($vo)/groups/\($gid)/applications\n..."
-             }
-           },
-           htmlMessage: {
-             en: { locale: "en", htmlFormat: true, subject: "", text: "" }
-           }
-         }
-       }')"
-   done
-
-   # # Obsolete due to deciding to test use dms approach in next step
-   # # Assign roles to user
-   # for role in GROUPCREATOR GROUPMEMBERSHIPMANAGER; do
-   #     echo "Assigning $role to user $USER_ID on group $new_group_id"
-   #     curl_it "$BASE_URL/authzResolver/setRole" \
-   #         "{\"role\":\"$role\",\"user\":$USER_ID,\"complementaryObject\":{\"id\":$new_group_id,\"beanName\":\"Group\"}}"
-   # done
-
-   # Assign dms group as GROUPCREATOR and GROUPMEMBERSHIPMANAGER
-   if [[ -n "$dms_group_id" ]]; then
-       for role in GROUPCREATOR GROUPMEMBERSHIPMANAGER; do
-           ${DEBUG} && echo "Assigning $role to dms group $dms_group_id on group $new_group_id"
-           curl_it "$BASE_URL/authzResolver/setRole" "$(jq -cn \
-               --arg role "$role" \
-               --argjson ag "$dms_group_id" \
-               --argjson gid "$new_group_id" \
-               '{role:$role, authorizedGroup:$ag, complementaryObject:{id:$gid, beanName:"Group"}}')"
-       done
-   else
-       ${DEBUG} && echo "Warning: dms group not found for this branch, skipping."
-   fi
-
-   # Remove GROUPADMIN
-   ${DEBUG} && echo "Removing GROUPADMIN from user $USER_ID on group $new_group_id"
-   curl_it "$BASE_URL/authzResolver/unsetRole" \
-       "{\"role\":\"GROUPADMIN\",\"user\":$USER_ID,\"complementaryObject\":{\"id\":$new_group_id,\"beanName\":\"Group\"}}"
-}
-
 print_all_my_groups() {
-   all_groups=$(curl_it "$BASE_URL/groupsManager/getAllGroups" "{\"vo\":\"$VO_ID\"}")
-   member_id=$(curl_it "$BASE_URL/membersManager/getMemberByUser" "{\"user\":\"$USER_ID\", \"vo\":\"$VO_ID\"}" | jq -r 'if type=="array" then .[0].id else .id end')
-   my_group_ids=$(curl_it "$BASE_URL/groupsManager/getMemberGroups" "{\"member\":\"$member_id\"}" | jq '[.[].id]')
-   direct_ids=$(curl_it "$BASE_URL/usersManager/getGroupsWhereUserIsAdmin" "{\"user\":\"$USER_ID\", \"vo\":\"$VO_ID\"}" | jq '[.[].id]')
+   all_groups=$(curl_it "${BASE_URL}/groupsManager/getAllGroups" "{\"vo\":\"$VO_ID\"}")
+   member_id=$(curl_it "${BASE_URL}/membersManager/getMemberByUser" "{\"user\":\"$USER_ID\", \"vo\":\"$VO_ID\"}" | jq -r 'if type=="array" then .[0].id else .id end')
+   my_group_ids=$(curl_it "${BASE_URL}/groupsManager/getMemberGroups" "{\"member\":\"$member_id\"}" | jq '[.[].id]')
+   direct_ids=$(curl_it "${BASE_URL}/usersManager/getGroupsWhereUserIsAdmin" "{\"user\":\"$USER_ID\", \"vo\":\"$VO_ID\"}" | jq '[.[].id]')
 
    # Find indirect groups via role check
    declare -A indirect_groups
@@ -211,7 +81,7 @@ print_all_my_groups() {
        echo "${direct_ids}" | jq -e --argjson id "${gid}" 'index($id) != null' > /dev/null && continue
 
        for role in GROUPCREATOR GROUPMEMBERSHIPMANAGER; do
-           via=$(curl_it "$BASE_URL/authzResolver/getAdminGroups" \
+           via=$(curl_it "${BASE_URL}/authzResolver/getAdminGroups" \
                "$(jq -cn --arg r "${role}" --argjson id "${gid}" '{role:$r,complementaryObjectId:$id,complementaryObjectName:"Group"}')" \
                | jq -r --argjson ids "${my_group_ids}" 'map(select(.id as $i | $ids|index($i))) | .[0].name // empty')
            if [[ -n "${via}" ]]; then
@@ -260,13 +130,127 @@ print_all_my_groups() {
    _LIST_OF_ALL_GROUPS="$(awk '{print $1}' <<< "${_PRINT_ALL_GROUPS_AND_DMS}")"
 
    echo ""
+   echo ""
    echo "   You are manager or admin of following groups"
    echo "                      ----------                    ----------       ----------           ----------"
    echo "${_PRINT_ALL_GROUPS_AND_DMS}"
    echo "                      ----------                    ----------       ----------           ----------"
 }
 
+echo -n "Gathering group permissions to print them ... "
 print_all_my_groups
+
+# $1 parentName
+# $2 subgroupname
+# $3 expirationdays
+make_new_subgroup(){
+   local parentNameClean="${1}"
+   local parentName="${1//\-/\:}"
+   local subgroupname="${2//\-/\_}"
+   local expirationdays="${3}"
+
+   all_groups=$(curl_it "${BASE_URL}/groupsManager/getAllGroups" "{\"vo\":\"$VO_ID\"}")
+   parentId=$(echo "${all_groups}" | jq -r --arg name "${parentName}" 'map(select(.name==$name)) | .[0].id')
+
+   # needed for notification CopyMail
+   # (notifications are copied by infra team from VO to Main group, and then
+   # this scriptays copies them from Main group to newly created subgroup)
+   local mainGroupName="$(cut -d'-' -f1,2 <<< ${parentName})"
+   local mainGroupId=$(echo "${all_groups}" | jq -r --arg name "${mainGroupName}" 'map(select(.name==$name)) | .[0].id')
+
+   if [[ -z "$parentId" || "$parentId" == "null" ]]; then
+       echo "Error: could not find group '${parentNameClean}'"
+       exit 1
+   fi
+
+   echo "Resolved parent '${parentName}' -> id: ${parentId}"
+
+   # find dms group by walk up from parentId
+   dms_group_id=""
+   current_id="$parentId"
+   while [[ -n "$current_id" && "$current_id" != "null" ]]; do
+       dms_group_id=$(echo "$all_groups" | jq -r --argjson pid "$current_id" \
+           'map(select(.shortName=="dms" and .parentGroupId==$pid)) | .[0].id // empty')
+       [[ -n "$dms_group_id" ]] && break
+       current_id=$(echo "$all_groups" | jq -r --argjson id "$current_id" \
+           'map(select(.id==$id)) | .[0].parentGroupId // empty')
+   done
+
+   ${DEBUG} && echo "dms group id: $dms_group_id"
+
+   # Create group
+   new_group=$(curl_it "${BASE_URL}/groupsManager/createGroup" \
+      "{\"parentGroup\": $parentId, \"group\": {\"name\": \"$subgroupname\"}}")
+   ${DEBUG2} && echo "createGroup raw response: $new_group"
+   new_group_id=$(echo "$new_group" | jq -r '.id')
+   ${DEBUG} && echo "new_group_id: $new_group_id"
+
+   # Add admin user
+   ${DEBUG} && echo "Adding admin user $USER_ID to group $new_group_id"
+   curl_it "${BASE_URL}/groupsManager/addAdmin" \
+       "{\"group\": \"$new_group_id\", \"user\": \"$USER_ID\"}"
+
+   # Add regular user
+   ${DEBUG} && echo "Adding user as a regular user $USER_ID to group $new_group_id"
+   curl_it "${BASE_URL}/groupsManager/addMember" \
+       "{\"group\": \"$new_group_id\", \"member\": \"$MEMBER_ID\"}"
+
+   # Set membership expiration attribute
+   ${DEBUG} && echo "Adding expiration attribute: +${expirationdays}d"
+   curl_it "${BASE_URL}/attributesManager/setAttributes" \
+       "{\"attributes\":[{\"namespace\":\"urn:perun:group:attribute-def:def\",\"type\":\"java.util.LinkedHashMap\",\"id\":3375,\"friendlyName\":\"groupMembershipExpirationRules\",\"value\":{\"period\":\"+${expirationdays}d\"}}],\"group\":\"$new_group_id\"}"
+
+   # Set unix group name attribute
+   ${DEBUG} && echo "Adding unix attribute: $parentNameClean-$subgroupname"
+   curl_it "${BASE_URL}/attributesManager/setAttribute" \
+       "{\"attribute\":{\"id\":3691,\"friendlyName\":\"unixGroupName-namespace:ggcc\",\"namespace\":\"urn:perun:group:attribute-def:def\",\"type\":\"java.lang.String\",\"displayName\":\"Unix group name in ggcc\",\"value\":\"$parentNameClean-$subgroupname\"},\"group\":$new_group_id}"
+
+   # Create application form and items
+   ${DEBUG} && echo "Creating application form for group $new_group_id"
+   curl_it "${BASE_URL}/registrarManager/createApplicationForm" "{\"group\":$new_group_id}"
+   ${DEBUG} && echo "Updating form items for group $new_group_id"
+    curl_it "${BASE_URL}/registrarManager/updateFormItems" "$(jq -cn \
+        --argjson gid "$new_group_id" '{
+            group: $gid,
+            items: [
+                {
+                    applicationTypes: ["INITIAL","EXTENSION"],
+                    ordnum: 0, type: "HEADING", shortname: "title",
+                    required: false, updatable: true, disabled: "NEVER", hidden: "NEVER",
+                    i18n: { en: { label: "Join the group", help: "", errorMessage: "" } }
+                },
+                {
+                    applicationTypes: ["INITIAL","EXTENSION"],
+                    ordnum: 1, type: "AUTO_SUBMIT_BUTTON", shortname: "autosubmit",
+                    required: false, updatable: true, disabled: "NEVER", hidden: "NEVER",
+                    i18n: { en: { label: "", help: "", errorMessage: "" } }
+                }
+            ]
+        }')"
+
+   # Copy notification mails from MAIN group to subgroup
+   curl_it "${BASE_URL}/registrarManager/copyMails" \
+      "{ \"fromGroup\": \"${mainGroupId}\", \"toGroup\" : \"${new_group_id}\" }"
+
+   # Assign dms group as GROUPCREATOR and GROUPMEMBERSHIPMANAGER
+   if [[ -n "$dms_group_id" ]]; then
+       for role in GROUPCREATOR GROUPMEMBERSHIPMANAGER; do
+           ${DEBUG} && echo "Assigning $role to dms group $dms_group_id on group $new_group_id"
+           curl_it "${BASE_URL}/authzResolver/setRole" "$(jq -cn \
+               --arg role "$role" \
+               --argjson ag "$dms_group_id" \
+               --argjson gid "$new_group_id" \
+               '{role:$role, authorizedGroup:$ag, complementaryObject:{id:$gid, beanName:"Group"}}')"
+       done
+   else
+       ${DEBUG} && echo "Warning: dms group not found for this branch, skipping."
+   fi
+
+   # Remove GROUPADMIN
+   ${DEBUG} && echo "Removing GROUPADMIN from user $USER_ID on group $new_group_id"
+   curl_it "${BASE_URL}/authzResolver/unsetRole" \
+       "{\"role\":\"GROUPADMIN\",\"user\":$USER_ID,\"complementaryObject\":{\"id\":$new_group_id,\"beanName\":\"Group\"}}"
+}
 
 new_project (){
    echo '    New PROJECT creation'
